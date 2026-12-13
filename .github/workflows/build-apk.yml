@@ -1,0 +1,126 @@
+name: Build Signed Android APK v3
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-extract v3 ZIP archive
+        run: |
+          ZIP_FILE=$(find . -maxdepth 3 -type f -iname "*v3*.zip" | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            ZIP_FILE=$(find . -maxdepth 3 -type f -iname "*.zip" | sort -V | tail -n 1)
+          fi
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Dang giai nen: $ZIP_FILE"
+            unzip -o "$ZIP_FILE" -d .
+          fi
+          if [ ! -f settings.gradle.kts ]; then
+            SUB_SETTINGS=$(find . -maxdepth 3 -name "settings.gradle.kts" | head -n 1)
+            if [ -n "$SUB_SETTINGS" ]; then
+              cp -r "$(dirname "$SUB_SETTINGS")"/* .
+            fi
+          fi
+          test -f settings.gradle.kts
+
+      - name: Ensure Kotlin BOM & Release config
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          p = Path("app/build.gradle.kts")
+          txt = p.read_text(encoding="utf-8")
+          txt = txt.replace("isMinifyEnabled = true", "isMinifyEnabled = false")
+          txt = txt.replace("isShrinkResources = true", "isShrinkResources = false")
+          if "androidx.activity:activity" not in txt:
+              txt = txt.replace(
+                  'implementation("androidx.appcompat:appcompat:1.7.0")',
+                  'implementation("androidx.appcompat:appcompat:1.7.0")\n    implementation("androidx.activity:activity:1.9.3")'
+              )
+          if "kotlin-bom" not in txt:
+              txt = txt.replace(
+                  "dependencies {",
+                  'dependencies {\n    implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.9.25"))\n    implementation("org.jetbrains.kotlin:kotlin-stdlib")'
+              )
+          p.write_text(txt, encoding="utf-8")
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Ensure Android SDK 35 & Licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR=$(find "$SDK_ROOT" -name sdkmanager 2>/dev/null | head -n 1)
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+            if [ ! -d "$SDK_ROOT/platforms/android-35" ]; then
+              yes | "$SDKMGR" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" || true
+            fi
+          fi
+
+      - name: Generate RSA-4096 Release Keystore
+        run: |
+          mkdir -p app
+          rm -f app/release.keystore
+          keytool -genkeypair -v \
+            -keystore app/release.keystore \
+            -storetype PKCS12 \
+            -alias saigontide \
+            -keyalg RSA -keysize 4096 -validity 10000 \
+            -storepass "SaigonTide#2026!" \
+            -keypass "SaigonTide#2026!" \
+            -dname "CN=ThuyTrieuSaiGon, OU=Personal, O=SaigonTide, L=HoChiMinh, C=VN"
+
+      - name: Build Signed Release APK
+        run: |
+          set -o pipefail
+          gradle assembleRelease -x lintVitalRelease -x lintVitalAnalyzeRelease --no-daemon --stacktrace 2>&1 | tee gradle_build.log
+
+      - name: Show exact error in Summary
+        if: failure()
+        run: |
+          echo "### Chi tiet loi Gradle" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          if [ -f gradle_build.log ]; then
+            tail -n 60 gradle_build.log >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify APK Signature (v1 + v2 + v3) & SHA-256
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          fi
+          test -f "$APK"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs "$APK"
+          fi
+          sha256sum "$APK" > app/build/outputs/apk/release/SHA256.txt
+          cp "$APK" app/build/outputs/apk/release/ThuyTrieuSaiGon-v1.0.1-release.apk
+
+      - name: Upload Signed APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThuyTrieuSaiGon-APK-v1.0.1
+          path: |
+            app/build/outputs/apk/release/ThuyTrieuSaiGon-v1.0.1-release.apk
+            app/build/outputs/apk/release/SHA256.txt
+            
